@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Deep Agents 聊天（FastAPI + SSE）</title>
+<style>
+  body { font-family: system-ui, -apple-system, sans-serif; max-width: 720px; margin: 0 auto; padding: 16px; background: #f5f6f7; }
+  h1 { font-size: 20px; }
+  #chat { display: flex; flex-direction: column; gap: 12px; min-height: 60vh; }
+  .msg { padding: 10px 14px; border-radius: 10px; max-width: 85%; white-space: pre-wrap; word-break: break-word; }
+  .user { align-self: flex-end; background: #2563eb; color: #fff; }
+  .assistant { align-self: flex-start; background: #fff; border: 1px solid #e2e2e2; white-space: normal; }
+  .answer { font-size: 14px; }
+  /* Markdown 渲染样式：marked + DOMPurify 产出的常见元素 */
+  .assistant p { margin: 0.4em 0; }
+  .assistant h1, .assistant h2, .assistant h3, .assistant h4 { margin: 0.8em 0 0.3em; }
+  .assistant h1 { font-size: 1.1em; }
+  .assistant h2 { font-size: 1.05em; }
+  .assistant h3, .assistant h4 { font-size: 1em; }
+  .assistant pre { background: #f5f6f8; border: 1px solid #e5e7eb; border-radius: 8px; padding: 10px; overflow-x: auto; }
+  .assistant code { font: 0.92em ui-monospace, Consolas, monospace; background: #f5f6f8; border-radius: 4px; padding: 1px 5px; }
+  .assistant pre code { background: none; padding: 0; }
+  .assistant ul, .assistant ol { margin: 0.4em 0; padding-left: 1.4em; }
+  .assistant blockquote { margin: 0.4em 0; padding: 2px 10px; border-left: 3px solid #cbd5e1; color: #64748b; }
+  .assistant table { border-collapse: collapse; margin: 0.5em 0; font-size: 0.95em; }
+  .assistant th, .assistant td { border: 1px solid #e5e7eb; padding: 4px 8px; }
+  .assistant a { color: #2563eb; }
+  .assistant hr { border: none; border-top: 1px solid #e5e7eb; margin: 0.8em 0; }
+  .steps-window { align-self: flex-start; width: 100%; max-width: 85%; border-radius: 10px; overflow: hidden;
+                  border: 1px solid #e0e0e0; background: #fafbfc; box-shadow: 0 1px 4px rgba(0,0,0,.06); }
+  .steps-title { background: #eef1f4; color: #6b7280; font-size: 12px; padding: 6px 10px; cursor: pointer; user-select: none; }
+  .steps-body { padding: 8px 10px; font: 12px/1.7 ui-monospace, Consolas, monospace; color: #4b5563;
+                max-height: 220px; overflow-y: auto; white-space: pre-wrap; word-break: break-word; }
+  form { display: flex; gap: 8px; margin-top: 12px; }
+  input { flex: 1; padding: 10px; border: 1px solid #ccc; border-radius: 8px; font-size: 14px; }
+  button { padding: 10px 18px; border: 0; border-radius: 8px; background: #2563eb; color: #fff; cursor: pointer; }
+  button:disabled { background: #9cb3e8; cursor: not-allowed; }
+</style>
+</head>
+<body>
+<h1>Deep Agents 聊天（FastAPI + SSE）</h1>
+<div id="chat"></div>
+<form id="form">
+  <input id="input" placeholder="输入任务，支持长文本粘贴；例如：整理一份 LangGraph 学习笔记写入 notes.md" autocomplete="off">
+  <button id="send">发送</button>
+</form>
+<!-- fetchEventSource / marked / DOMPurify：均为 jsdelivr /+esm 单文件包，下载到本地 static/ 离线可用 -->
+<script type="module">
+import { fetchEventSource } from "/static/fetch-event-source.mjs";
+import { marked } from "/static/marked.esm.mjs";
+import DOMPurify from "/static/purify.esm.mjs";
+
+// markdown → 消毒后 HTML；breaks 让单个换行也成 <br>（聊天观感），gfm 支持表格/删除线
+const renderMd = (md) => DOMPurify.sanitize(marked.parse(md, { breaks: true, gfm: true }));
+
+const chat = document.getElementById("chat");
+const form = document.getElementById("form");
+const input = document.getElementById("input");
+const send = document.getElementById("send");
+// 每次刷新页面生成新会话；同一 thread_id 内有多轮记忆（服务端 checkpointer 保存）
+const threadId = crypto.randomUUID();
+
+function addUser(text) {
+  const div = document.createElement("div");
+  div.className = "msg user";
+  div.textContent = text;
+  chat.appendChild(div);
+  window.scrollTo(0, document.body.scrollHeight);
+}
+
+function addAnswer() {
+  // 回答正文：独立窗口，模型逐字流式写入，每次追加后整段重渲染 markdown
+  const div = document.createElement("div");
+  div.className = "msg assistant";
+  chat.appendChild(div);
+  window.scrollTo(0, document.body.scrollHeight);
+  return div;
+}
+
+function addStepsWindow(answerEl) {
+  // updates 步骤日志：浅色“执行步骤”窗口，插入到回答消息上方。
+  // 点击标题可折叠/展开；执行结束后由 toggleSteps 自动折叠。
+  const win = document.createElement("div");
+  win.className = "steps-window";
+  const title = document.createElement("div");
+  title.className = "steps-title";
+  title.textContent = "执行步骤 ▾";
+  // 语义化可点击：role=button + 键盘支持，辅助技术与自动化才能可靠触发
+  title.setAttribute("role", "button");
+  title.setAttribute("tabindex", "0");
+  title.addEventListener("click", () => toggleSteps(win));
+  title.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" || ev.key === " ") {
+      ev.preventDefault();
+      toggleSteps(win);
+    }
+  });
+  const body = document.createElement("div");
+  body.className = "steps-body";
+  win.append(title, body);
+  chat.insertBefore(win, answerEl);
+  window.scrollTo(0, document.body.scrollHeight);
+  return win;
+}
+
+// 折叠/展开步骤窗口；forceCollapsed 给定时强制该状态（函数声明，模块严格模式下也可先调用后定义）
+function toggleSteps(win, forceCollapsed) {
+  const body = win.querySelector(".steps-body");
+  const title = win.querySelector(".steps-title");
+  const collapsed = forceCollapsed ?? !body.hidden;  // 手动点击时取反；forceCollapsed 优先
+  body.hidden = collapsed;
+  title.textContent = collapsed ? "执行步骤 ▸（已完成，点击展开）" : "执行步骤 ▾";
+};
+
+function logLine(stepsBody, text) {
+  const line = document.createElement("div");
+  line.textContent = text;
+  stepsBody.appendChild(line);
+  window.scrollTo(0, document.body.scrollHeight);
+}
+
+form.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const text = input.value.trim();
+  if (!text || send.disabled) return;
+  input.value = "";
+  addUser(text);
+  const answerEl = addAnswer();
+  let answerMd = "";                             // 本轮回答的 markdown 原文，逐字累积
+  let stepsWin = null;                           // 首条 tool_call/tool_result/error 到达时才创建步骤窗口
+  let stepsBody = null;
+  const ensureSteps = () => {
+    if (!stepsWin) {
+      stepsWin = addStepsWindow(answerEl);
+      stepsBody = stepsWin.querySelector(".steps-body");
+    }
+    return stepsBody;
+  };
+  send.disabled = true;
+
+  try {
+    // POST + JSON body（无 GET 查询串的 8KB 限制）；帧解析/收尾由库负责，
+    // 前端只需在 onmessage 里按事件类型渲染。
+    await fetchEventSource("/chat/sse", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: text, thread_id: threadId }),
+      openWhenHidden: true,                      // 切到别的标签页时也不暂停接收
+      onmessage: (ev) => {
+        const d = JSON.parse(ev.data);
+        if (d.type === "text") {                 // 主代理回答，逐字累积后整段重渲染 markdown
+          answerMd += d.content;
+          answerEl.innerHTML = renderMd(answerMd);
+          window.scrollTo(0, document.body.scrollHeight);
+        } else if (d.type === "tool_call") {     // 模型发起工具调用（含完整参数）
+          logLine(ensureSteps(), "[model] 请求工具 " + d.name + "(" + JSON.stringify(d.args) + ")");
+        } else if (d.type === "tool_result") {   // 工具 / 子代理返回
+          const label = d.name === "task" ? "子代理返回" : d.name + " 执行结果";
+          logLine(ensureSteps(), "[tools] " + label + ": " + d.result);
+        } else if (d.type === "error") {
+          logLine(ensureSteps(), "[错误 " + d.code + "] " + d.msg);
+        }
+        // "done"：服务端收尾，流会自然结束，无需处理
+      },
+      onerror: (err) => {
+        // 抛出异常以阻止库的默认自动重试
+        logLine(ensureSteps(), "[连接错误] " + (err?.message ?? err));
+        throw err;
+      },
+    });
+  } catch (err) {
+    logLine(ensureSteps(), "[连接失败] " + (err?.message ?? err));
+  } finally {
+    // 本轮执行结束：自动折叠步骤窗口（标题栏仍在，点击可展开）
+    if (stepsWin) toggleSteps(stepsWin, true);
+    send.disabled = false;
+    input.focus();
+    window.scrollTo(0, document.body.scrollHeight);
+  }
+});
+</script>
+</body>
+</html>
